@@ -1,0 +1,122 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum ScreeningJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+  FAILED
+}
+
+enum ResumeParseStatus {
+  UPLOADED
+  EXTRACTING
+  EXTRACTED
+  ANALYZING
+  ANALYZED
+  PARSE_FAILED
+  ANALYSIS_FAILED
+}
+
+enum ModelConfigConnectionStatus {
+  NOT_CONFIGURED
+  CONNECTED
+  FAILED
+}
+
+model ScreeningJob {
+  id               String             @id @default(cuid())
+  title            String
+  jdText           String             @db.Text
+  status           ScreeningJobStatus @default(PENDING)
+  totalResumes     Int                @default(0)
+  processedResumes Int                @default(0)
+  failedResumes    Int                @default(0)
+  averageScore     Float?
+  highMatchCount   Int                @default(0)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  resumes          Resume[]
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Resume {
+  id             String          @id @default(cuid())
+  screeningJobId String
+  fileName       String
+  storagePath    String
+  storageBucket  String?
+  storageRegion  String?
+  fileType       String
+  fileSize       Int
+  rawText        String?         @db.Text
+  parseStatus    ResumeParseStatus @default(UPLOADED)
+  candidateName  String?
+  candidateEmail String?
+  candidatePhone String?
+  errorMessage   String?         @db.Text
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  screeningJob   ScreeningJob    @relation(fields: [screeningJobId], references: [id], onDelete: Cascade)
+  analysis       ResumeAnalysis?
+
+  @@index([screeningJobId])
+  @@index([parseStatus])
+}
+
+model ResumeAnalysis {
+  id                 String              @id @default(cuid())
+  resumeId           String              @unique
+  overallScore       Int
+  matchLevel         String
+  summary            String              @db.Text
+  strengths          Json
+  risks              Json
+  interviewQuestions Json
+  recommendation     String
+  candidateProfile   Json
+  analysisModel      String
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  resume             Resume              @relation(fields: [resumeId], references: [id], onDelete: Cascade)
+  dimensions         AnalysisDimension[]
+
+  @@index([overallScore])
+}
+
+model AnalysisDimension {
+  id               String         @id @default(cuid())
+  resumeAnalysisId String
+  dimensionKey     String
+  dimensionName    String
+  score            Int
+  reason           String         @db.Text
+  createdAt        DateTime       @default(now())
+  resumeAnalysis   ResumeAnalysis @relation(fields: [resumeAnalysisId], references: [id], onDelete: Cascade)
+
+  @@index([resumeAnalysisId])
+}
+
+model ModelServiceConfig {
+  id                  String                      @id @default("global")
+  provider            String                      @default("OPENAI")
+  baseUrl             String?
+  model               String                      @default("gpt-5.4")
+  apiKeyEncrypted     String?
+  apiKeyLast4         String?
+  connectionStatus    ModelConfigConnectionStatus @default(NOT_CONFIGURED)
+  lastTestedAt        DateTime?
+  lastConnectionError String?                     @db.Text
+  createdAt           DateTime                    @default(now())
+  updatedAt           DateTime                    @updatedAt
+}

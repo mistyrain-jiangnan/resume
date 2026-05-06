@@ -1,4 +1,4 @@
-import OpenAI from "openai";
+import OpenAI, { APIError } from "openai";
 import { ZodError } from "zod";
 import {
   getActiveModelConfig,
@@ -288,6 +288,22 @@ function truncateForError(value: string, max = 2_000) {
   return value.length > max ? `${value.slice(0, max)}...` : value;
 }
 
+function formatModelAccessError(error: APIError<number>) {
+  if (error.status === 401) {
+    return "模型服务认证失败，请检查 API Key 或 Base URL。";
+  }
+
+  if (error.status === 403) {
+    return "模型服务没有访问权限，请检查 API Key 的模型权限。";
+  }
+
+  return error.message;
+}
+
+function isModelAccessError(error: unknown): error is APIError<number> {
+  return error instanceof APIError && (error.status === 401 || error.status === 403);
+}
+
 function safeSerialize(value: unknown) {
   try {
     const serialized = JSON.stringify(value, null, 2);
@@ -455,6 +471,29 @@ function normalizeRecommendation(value: unknown) {
   }
 
   return "建议保留观察";
+}
+
+function deriveRecommendation(
+  overallScore: number,
+  hardRejectChecks: Array<{ conclusion: string }>,
+) {
+  if (hardRejectChecks.some((item) => item.conclusion === "命中")) {
+    return "建议淘汰" as const;
+  }
+
+  if (overallScore >= 80) {
+    return "建议优先面试" as const;
+  }
+
+  if (overallScore >= 70) {
+    return "建议进入一面" as const;
+  }
+
+  if (overallScore >= 60) {
+    return "建议保留观察" as const;
+  }
+
+  return "建议淘汰" as const;
 }
 
 function normalizeCheckConclusion(value: unknown) {
@@ -880,7 +919,15 @@ function validateNormalizedResult(
     );
   }
 
-  return normalizeResumeAnalysisOutput(parsed.data);
+  const normalized = normalizeResumeAnalysisOutput(parsed.data);
+
+  return {
+    ...normalized,
+    recommendation: deriveRecommendation(
+      normalized.scoring.overall_score,
+      normalized.hard_reject_checks,
+    ),
+  };
 }
 
 async function parseModelOutputWithRecovery(
@@ -915,6 +962,10 @@ export async function analyzeResumeAgainstJd(
     );
     return parseModelOutputWithRecovery(client, config.model, rawOutput);
   } catch (structuredError) {
+    if (isModelAccessError(structuredError)) {
+      throw new Error(formatModelAccessError(structuredError));
+    }
+
     const structuredMessage =
       structuredError instanceof Error
         ? structuredError.message
@@ -929,6 +980,10 @@ export async function analyzeResumeAgainstJd(
       );
       return parseModelOutputWithRecovery(client, config.model, rawOutput);
     } catch (fallbackError) {
+      if (isModelAccessError(fallbackError)) {
+        throw new Error(formatModelAccessError(fallbackError));
+      }
+
       if (fallbackError instanceof ModelOutputValidationError) {
         throw fallbackError;
       }

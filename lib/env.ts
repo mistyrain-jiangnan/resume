@@ -36,14 +36,10 @@ function requireAnyEnv(names: string[]) {
 }
 
 export const env = {
-  databaseUrl: normalizeEnvValue(process.env.DATABASE_URL),
-  directUrl: normalizeEnvValue(process.env.DIRECT_URL),
-  supabaseUrl: normalizeEnvValue(process.env.NEXT_PUBLIC_SUPABASE_URL),
-  supabaseAnonKey: getFirstEnvValue([
-    "NEXT_PUBLIC_SUPABASE_ANON_KEY",
-    "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY",
-  ]),
-  supabaseServiceRoleKey: normalizeEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY),
+  databaseUrl:
+    normalizeEnvValue(process.env.SQLITE_DATABASE_URL) ??
+    normalizeEnvValue(process.env.DATABASE_URL),
+  sqliteDatabaseUrl: normalizeEnvValue(process.env.SQLITE_DATABASE_URL),
   tencentCosSecretId: getFirstEnvValue(["TENCENT_COS_SECRET_ID", "SecretId"]),
   tencentCosSecretKey: getFirstEnvValue(["TENCENT_COS_SECRET_KEY", "SecretKey"]),
   tencentCosBucket: normalizeEnvValue(process.env.TENCENT_COS_BUCKET),
@@ -54,13 +50,6 @@ export const env = {
 };
 
 export const getRequiredEnv = {
-  supabaseUrl: () => requireAnyEnv(["NEXT_PUBLIC_SUPABASE_URL"]),
-  supabaseAnonKey: () =>
-    requireAnyEnv([
-      "NEXT_PUBLIC_SUPABASE_ANON_KEY",
-      "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY",
-    ]),
-  supabaseServiceRoleKey: () => requireAnyEnv(["SUPABASE_SERVICE_ROLE_KEY"]),
   tencentCosSecretId: () => requireAnyEnv(["TENCENT_COS_SECRET_ID", "SecretId"]),
   tencentCosSecretKey: () => requireAnyEnv(["TENCENT_COS_SECRET_KEY", "SecretKey"]),
   tencentCosBucket: () => requireAnyEnv(["TENCENT_COS_BUCKET"]),

@@ -19,7 +19,7 @@ export async function POST(request: Request) {
       .getAll("files")
       .filter((value): value is File => value instanceof File);
 
-    const screening = await createScreeningJob({
+    const result = await createScreeningJob({
       title,
       jdText,
       hardRejectCriteria,
@@ -27,7 +27,14 @@ export async function POST(request: Request) {
       files,
     });
 
-    return NextResponse.json({ screeningId: screening.id }, { status: 201 });
+    return NextResponse.json(
+      {
+        screeningId: result.screening.id,
+        uploadedCount: result.uploadedCount,
+        duplicateCount: result.duplicateCount,
+      },
+      { status: 201 },
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : "创建筛选任务失败。";
     return NextResponse.json({ error: message }, { status: 400 });

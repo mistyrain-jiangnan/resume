@@ -1,4 +1,4 @@
-import OpenAI from "openai";
+import OpenAI, { APIError } from "openai";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import {
@@ -9,12 +9,12 @@ import {
 const GLOBAL_MODEL_CONFIG_ID = "global";
 
 const editableModelConfigSchema = z.object({
-  baseUrl: z.string().trim().min(1, "Base URL is required.").url("Base URL is invalid."),
+  baseUrl: z.string().trim().min(1, "Base URL 不能为空。").url("Base URL 格式不正确。"),
   model: z
     .string()
     .trim()
-    .min(1, "Model is required.")
-    .max(120, "Model must be 120 characters or fewer."),
+    .min(1, "模型名称不能为空。")
+    .max(120, "模型名称不能超过 120 个字符。"),
   apiKey: z.string().trim().optional(),
 });
 
@@ -79,8 +79,16 @@ function getApiKeyLast4(apiKey: string) {
 }
 
 function formatOpenAIError(error: unknown) {
+  if (error instanceof APIError && error.status === 401) {
+    return "模型服务认证失败，请检查 API Key 或 Base URL。";
+  }
+
+  if (error instanceof APIError && error.status === 403) {
+    return "模型服务没有访问权限，请检查 API Key 的模型权限。";
+  }
+
   if (error instanceof z.ZodError) {
-    return error.issues[0]?.message ?? "Config validation failed.";
+    return error.issues[0]?.message ?? "配置校验失败。";
   }
 
   if (error instanceof OpenAI.APIError) {
@@ -91,7 +99,7 @@ function formatOpenAIError(error: unknown) {
     return error.message;
   }
 
-  return "Model service request failed.";
+  return "模型服务请求失败。";
 }
 
 function buildModelsUrl(baseUrl: string) {
@@ -114,27 +122,27 @@ async function assertJsonResponse(response: Response) {
           throw new Error(payload.error.message);
         }
       } catch {
-        throw new Error(`Gateway request failed with status ${response.status}.`);
+        throw new Error(`网关请求失败，状态码 ${response.status}。`);
       }
     }
 
     if (contentType.includes("text/html")) {
       throw new Error(
-        "The configured Base URL returned an HTML page instead of an OpenAI-compatible API response. Check that the Base URL points to the API root, for example .../v1.",
+        "当前配置的 Base URL 返回了 HTML 页面，而不是兼容 OpenAI 的 API 响应。请确认 Base URL 指向 API 根路径，例如 .../v1。",
       );
     }
 
-    throw new Error(`Gateway request failed with status ${response.status}.`);
+    throw new Error(`网关请求失败，状态码 ${response.status}。`);
   }
 
   if (!contentType.includes("application/json")) {
     if (contentType.includes("text/html") || bodyText.startsWith("<!doctype html")) {
       throw new Error(
-        "The configured Base URL returned HTML instead of JSON. This usually means the URL points to the web UI, not the OpenAI-compatible API endpoint.",
+        "当前配置的 Base URL 返回了 HTML 而不是 JSON。通常说明这个 URL 指向了网页界面，而不是兼容 OpenAI 的 API 地址。",
       );
     }
 
-    throw new Error("Gateway did not return JSON.");
+    throw new Error("网关没有返回 JSON 数据。");
   }
 
   return JSON.parse(bodyText) as { data?: unknown[] };
@@ -157,7 +165,7 @@ async function resolveApiKey(apiKey: string | undefined, existingConfig: StoredM
     return decryptConfigSecret(existingConfig.apiKeyEncrypted);
   }
 
-  throw new Error("API key is required.");
+  throw new Error("API Key 不能为空。");
 }
 
 async function resolveEditableInput(input: EditableModelConfigInput) {
@@ -190,7 +198,7 @@ export async function getActiveModelConfig(): Promise<ActiveModelConfig> {
 
   if (!storedConfig?.baseUrl || !storedConfig.apiKeyEncrypted) {
     throw new Error(
-      "Model service is not configured. Save Base URL, Model, and API key first.",
+      "模型服务尚未配置，请先保存 Base URL、模型名称和 API Key。",
     );
   }
 
@@ -227,7 +235,7 @@ export async function testModelConfigConnection(input: EditableModelConfigInput)
 
       if (modelsError instanceof Error) {
         console.warn(
-          "Model gateway /models check failed, but responses probe succeeded:",
+          "模型网关 /models 检查失败，但 responses 探测成功：",
           modelsError.message,
         );
       }
@@ -253,7 +261,7 @@ export async function saveModelConfig(input: EditableModelConfigInput) {
     : existingConfig?.apiKeyLast4;
 
   if (!encryptedApiKey || !apiKeyLast4) {
-    throw new Error("API key is required.");
+    throw new Error("API Key 不能为空。");
   }
 
   const savedConfig = await prisma.modelServiceConfig.upsert({

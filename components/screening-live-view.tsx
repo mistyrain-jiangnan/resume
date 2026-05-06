@@ -56,6 +56,7 @@ type Resume = {
   id: string;
   fileName: string;
   parseStatus: string;
+  duplicateOfResumeId: string | null;
   candidateName: string | null;
   candidateEmail: string | null;
   candidatePhone: string | null;
@@ -83,6 +84,7 @@ type FilterMode = "all" | "high" | "risk" | "recommended";
 
 const pendingResumeStatuses = new Set(["UPLOADED", "EXTRACTING", "EXTRACTED", "ANALYZING"]);
 const failedResumeStatuses = new Set(["PARSE_FAILED", "ANALYSIS_FAILED"]);
+const duplicateResumeStatuses = new Set(["DUPLICATE_SKIPPED"]);
 
 async function fetchScreening(id: string) {
   const response = await fetch(`/api/screenings/${id}`, { cache: "no-store" });
@@ -185,7 +187,6 @@ export function ScreeningLiveView({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [isStarting, setIsStarting] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [isRetryingFailed, setIsRetryingFailed] = useState(false);
   const [uploadFiles, setUploadFiles] = useState<File[]>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -237,6 +238,9 @@ export function ScreeningLiveView({
     null;
 
   const failedResumes = screening.resumes.filter((resume) => failedResumeStatuses.has(resume.parseStatus));
+  const duplicateResumes = screening.resumes.filter((resume) =>
+    duplicateResumeStatuses.has(resume.parseStatus),
+  );
 
   const startButtonLabel =
     screening.status === "PROCESSING"
@@ -251,17 +255,26 @@ export function ScreeningLiveView({
     setIsStarting(true);
     setError("");
     setNotice("");
+
     try {
       const response = await fetch(`/api/screenings/${screeningId}/run`, { method: "POST" });
       const payload = await response.json();
+
       if (!response.ok) throw new Error(payload.error ?? "启动分析失败。");
-      setScreening(payload.screening as Screening);
+
+      const nextScreening = payload.screening as Screening;
+
+      setScreening({
+        ...nextScreening,
+        status: "PROCESSING",
+      });
+      void refreshScreening();
     } catch (startError) {
       setError(startError instanceof Error ? startError.message : "启动分析失败。");
     } finally {
       setIsStarting(false);
     }
-  }, [screeningId]);
+  }, [refreshScreening, screeningId]);
 
   useEffect(() => {
     if (
@@ -273,6 +286,27 @@ export function ScreeningLiveView({
       void startScreening();
     }
   }, [analyzedResumeCount, pendingResumeCount, screening.status, searchParams, startScreening]);
+
+  useEffect(() => {
+    const uploadedCount = Number(searchParams.get("uploaded") ?? 0);
+    const duplicateCount = Number(searchParams.get("duplicates") ?? 0);
+
+    if (uploadedCount <= 0 && duplicateCount <= 0) {
+      return;
+    }
+
+    const noticeParts: string[] = [];
+
+    if (uploadedCount > 0) {
+      noticeParts.push(`已接收 ${uploadedCount} 份新简历`);
+    }
+
+    if (duplicateCount > 0) {
+      noticeParts.push(`自动标记 ${duplicateCount} 份重复件`);
+    }
+
+    setNotice((current) => current || noticeParts.join("，"));
+  }, [searchParams]);
 
   useEffect(() => {
     if (screening.status !== "PROCESSING") return;
@@ -306,44 +340,22 @@ export function ScreeningLiveView({
       if (!response.ok) throw new Error(payload.error ?? "追加简历失败。");
       setScreening(payload.screening as Screening);
       setUploadFiles([]);
-      setNotice(`已追加 ${uploadFiles.length} 份简历，请手动点击“分析新增简历”。`);
+      const uploadedCount = Number(payload.uploadedCount ?? 0);
+      const duplicateCount = Number(payload.duplicateCount ?? 0);
+      const noticeParts = [`已接收 ${uploadedCount} 份新简历`];
+
+      if (duplicateCount > 0) {
+        noticeParts.push(`自动标记 ${duplicateCount} 份重复件`);
+      }
+
+      noticeParts.push("请手动点击“分析新增简历”。");
+      setNotice(noticeParts.join("，"));
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : "追加简历失败。");
     } finally {
       setIsUploading(false);
     }
   }
-
-  const retryFailedResumes = useCallback(async () => {
-    if (failedResumes.length === 0) {
-      return;
-    }
-
-    setIsRetryingFailed(true);
-    setError("");
-    setNotice("");
-
-    try {
-      const response = await fetch(`/api/screenings/${screeningId}/retry-failed`, {
-        method: "POST",
-      });
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error ?? "重新分析失败简历失败。");
-      }
-
-      setScreening(payload.screening as Screening);
-      setNotice(`已重新提交 ${failedResumes.length} 份失败简历。`);
-    } catch (retryError) {
-      setError(
-        retryError instanceof Error
-          ? retryError.message
-          : "重新分析失败简历失败。",
-      );
-    } finally {
-      setIsRetryingFailed(false);
-    }
-  }, [failedResumes.length, screeningId]);
 
   return (
     <div className="space-y-6">
@@ -617,6 +629,26 @@ export function ScreeningLiveView({
                   <div>
                     <p className="text-sm font-semibold text-rose-800">{resume.fileName}</p>
                     <p className="mt-1 text-sm text-rose-700">{resume.errorMessage || "处理失败"}</p>
+                  </div>
+                  <StatusBadge status={resume.parseStatus} kind="resume" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      ) : null}
+
+      {duplicateResumes.length > 0 ? (
+        <SectionCard title="重复件">
+          <div className="grid gap-3">
+            {duplicateResumes.map((resume) => (
+              <div key={resume.id} className="rounded-[22px] border border-amber-100 bg-amber-50 px-4 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-semibold text-amber-900">{resume.fileName}</p>
+                    <p className="mt-1 text-sm text-amber-800">
+                      {resume.errorMessage || "重复件已跳过分析。"}
+                    </p>
                   </div>
                   <StatusBadge status={resume.parseStatus} kind="resume" />
                 </div>

@@ -62,7 +62,19 @@ export function NewScreeningForm() {
           throw new Error(payload.error ?? "创建筛选任务失败。");
         }
 
-        router.push(`/screenings/${payload.screeningId}?run=1`);
+        const nextParams = new URLSearchParams({ run: "1" });
+        const uploadedCount = Number(payload.uploadedCount ?? 0);
+        const duplicateCount = Number(payload.duplicateCount ?? 0);
+
+        if (uploadedCount > 0) {
+          nextParams.set("uploaded", String(uploadedCount));
+        }
+
+        if (duplicateCount > 0) {
+          nextParams.set("duplicates", String(duplicateCount));
+        }
+
+        router.push(`/screenings/${payload.screeningId}?${nextParams.toString()}`);
       } catch (submitError) {
         setError(
           submitError instanceof Error

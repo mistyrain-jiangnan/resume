@@ -1,4 +1,8 @@
-import { getScreeningById, processScreeningJob } from "@/lib/screenings";
+import {
+  failActiveScreeningRun,
+  getScreeningById,
+  processScreeningJob,
+} from "@/lib/screenings";
 
 const activeRuns = new Map<string, Promise<void>>();
 const queuedRuns = new Set<string>();
@@ -27,8 +31,22 @@ export function startScreeningRunInBackground(screeningId: string) {
         }
       }
     })
-    .catch((error) => {
+    .catch(async (error) => {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "简历分析任务启动失败。";
+
       console.error(`Background screening run failed for ${screeningId}:`, error);
+
+      try {
+        await failActiveScreeningRun(screeningId, message);
+      } catch (syncError) {
+        console.error(
+          `Failed to persist screening run failure for ${screeningId}:`,
+          syncError,
+        );
+      }
     })
     .finally(() => {
       queuedRuns.delete(screeningId);

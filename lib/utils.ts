@@ -31,5 +31,10 @@ export function deriveScreeningTitle(jdText: string) {
 }
 
 export function isTerminalResumeStatus(status: string) {
-  return ["ANALYZED", "PARSE_FAILED", "ANALYSIS_FAILED"].includes(status);
+  return [
+    "ANALYZED",
+    "PARSE_FAILED",
+    "ANALYSIS_FAILED",
+    "DUPLICATE_SKIPPED",
+  ].includes(status);
 }

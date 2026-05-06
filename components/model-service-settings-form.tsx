@@ -23,14 +23,14 @@ function statusTone(status: PublicModelConfig["connectionStatus"]) {
 
 function statusLabel(status: PublicModelConfig["connectionStatus"]) {
   if (status === "CONNECTED") {
-    return "Connected";
+    return "已连接";
   }
 
   if (status === "FAILED") {
-    return "Failed";
+    return "失败";
   }
 
-  return "Not configured";
+  return "未配置";
 }
 
 export function ModelServiceSettingsForm({
@@ -51,7 +51,7 @@ export function ModelServiceSettingsForm({
     const payload = await response.json();
 
     if (!response.ok) {
-      throw new Error(payload.error ?? "Request failed.");
+      throw new Error(payload.error ?? "请求失败。");
     }
 
     return payload;
@@ -77,9 +77,9 @@ export function ModelServiceSettingsForm({
         }),
       );
 
-      setSuccessMessage("Connection test succeeded.");
+      setSuccessMessage("连接测试成功。");
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Connection test failed.");
+      setErrorMessage(error instanceof Error ? error.message : "连接测试失败。");
     } finally {
       setIsTesting(false);
     }
@@ -109,9 +109,9 @@ export function ModelServiceSettingsForm({
       setBaseUrl(payload.config.baseUrl);
       setModel(payload.config.model);
       setApiKey("");
-      setSuccessMessage("Model config saved.");
+      setSuccessMessage("模型配置已保存。");
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "Save failed.");
+      setErrorMessage(error instanceof Error ? error.message : "保存失败。");
     } finally {
       setIsSaving(false);
     }
@@ -123,23 +123,23 @@ export function ModelServiceSettingsForm({
         <div>
           <div className="inline-flex items-center gap-2 rounded-full bg-sky-50 px-3 py-1 text-xs font-semibold tracking-[0.12em] text-sky-700">
             <Sparkles className="h-3.5 w-3.5" />
-            ChatGPT / OpenAI Compatible
+            ChatGPT / OpenAI 兼容
           </div>
           <h3 className="mt-4 text-2xl font-semibold tracking-tight text-[#0C4A6E]">
-            Model Service
+            模型服务
           </h3>
           <p className="mt-2 max-w-2xl text-sm leading-7 text-slate-500">
-            This is a shared system-wide config. The API key is encrypted before it is stored.
+            这是全系统共享的配置。API Key 会在存储前加密，不会以明文保存。
           </p>
         </div>
         <div className={`rounded-full px-4 py-2 text-sm font-semibold ${statusTone(savedConfig.connectionStatus)}`}>
-          Status: {statusLabel(savedConfig.connectionStatus)}
+          状态：{statusLabel(savedConfig.connectionStatus)}
         </div>
       </div>
 
       <div className="mt-6 grid gap-5 lg:grid-cols-2">
         <label className="block">
-          <span className="mb-2 block text-sm font-medium text-slate-700">Base URL</span>
+          <span className="mb-2 block text-sm font-medium text-slate-700">接口 Base URL</span>
           <input
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
@@ -149,7 +149,7 @@ export function ModelServiceSettingsForm({
         </label>
 
         <label className="block">
-          <span className="mb-2 block text-sm font-medium text-slate-700">Model</span>
+          <span className="mb-2 block text-sm font-medium text-slate-700">模型名称</span>
           <input
             value={model}
             onChange={(event) => setModel(event.target.value)}
@@ -164,8 +164,8 @@ export function ModelServiceSettingsForm({
           <span className="text-sm font-medium text-slate-700">API Key</span>
           <span className="text-xs text-slate-400">
             {savedConfig.hasApiKey
-              ? `Saved ${savedConfig.apiKeyHint}; leave blank to keep it unchanged`
-              : "No API key saved yet"}
+              ? `已保存 ${savedConfig.apiKeyHint}；留空则保持不变`
+              : "当前还没有保存 API Key"}
           </span>
         </div>
         <input
@@ -175,7 +175,7 @@ export function ModelServiceSettingsForm({
           onCopy={(event) => event.preventDefault()}
           onCut={(event) => event.preventDefault()}
           autoComplete="new-password"
-          placeholder={savedConfig.hasApiKey ? "Enter a new API key to replace the saved one" : "Enter API key"}
+          placeholder={savedConfig.hasApiKey ? "输入新的 API Key 以替换当前值" : "请输入 API Key"}
           className="h-12 w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 text-sm text-slate-700 outline-none transition focus:border-[#0EA5E9] focus:bg-white focus:ring-2 focus:ring-[#BAE6FD]"
         />
       </label>
@@ -183,10 +183,10 @@ export function ModelServiceSettingsForm({
       <div className="mt-5 rounded-[24px] bg-slate-50 p-4 text-sm text-slate-600">
         <div className="flex flex-wrap items-center gap-2">
           <ShieldCheck className="h-4 w-4 text-emerald-600" />
-          <span>The API key is only handled on the server and is never returned in plaintext.</span>
+          <span>API Key 只会在服务端处理，不会以明文形式返回到前端。</span>
         </div>
         {savedConfig.lastTestedAt ? (
-          <p className="mt-2 text-slate-500">Last successful test: {formatDate(savedConfig.lastTestedAt)}</p>
+          <p className="mt-2 text-slate-500">最近一次成功测试：{formatDate(savedConfig.lastTestedAt)}</p>
         ) : null}
       </div>
 
@@ -212,12 +212,12 @@ export function ModelServiceSettingsForm({
           {isTesting ? (
             <>
               <LoaderCircle className="h-4 w-4 animate-spin" />
-              Testing...
+              测试中...
             </>
           ) : (
             <>
               <CheckCircle2 className="h-4 w-4" />
-              Test connection
+              测试连接
             </>
           )}
         </button>
@@ -231,12 +231,12 @@ export function ModelServiceSettingsForm({
           {isSaving ? (
             <>
               <LoaderCircle className="h-4 w-4 animate-spin" />
-              Saving...
+              保存中...
             </>
           ) : (
             <>
               <Save className="h-4 w-4" />
-              Save config
+              保存配置
             </>
           )}
         </button>

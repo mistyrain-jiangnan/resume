@@ -1,6 +1,5 @@
 import {
   CheckCircle2,
-  Cloud,
   Database,
   FolderArchive,
   Sparkles,
@@ -12,20 +11,19 @@ import { getPublicModelConfig } from "@/lib/model-service-config";
 export const dynamic = "force-dynamic";
 
 const capabilityList = [
-  "Paste a job description manually",
-  "Upload resume files in PDF or DOCX",
-  "Score, rank, and flag resume risk points",
-  "Save screening history and analysis results",
-  "Append new resumes to the same job and rerank",
-  "Store source files in Tencent Cloud COS",
+  "支持手动粘贴岗位 JD",
+  "支持上传 PDF 或 DOCX 简历",
+  "支持自动评分、排序并标注风险点",
+  "支持保存筛选历史和分析结果",
+  "支持向同一任务追加简历并重新排序",
+  "支持将原始文件存储到腾讯云 COS",
 ];
 
 export default async function SettingsPage() {
-  const databaseConfigured = Boolean(env.databaseUrl);
-  const supabaseConfigured =
-    Boolean(env.supabaseUrl) &&
-    Boolean(env.supabaseAnonKey) &&
-    Boolean(env.supabaseServiceRoleKey);
+  const databaseConfigured = Boolean(env.sqliteDatabaseUrl || env.databaseUrl);
+  const sqliteConfigured =
+    Boolean(env.sqliteDatabaseUrl || env.databaseUrl) &&
+    (env.sqliteDatabaseUrl || env.databaseUrl)?.startsWith("file:");
   const cosConfigured = Boolean(env.tencentCosBucket) && Boolean(env.tencentCosRegion);
   const modelConfig = await getPublicModelConfig();
   const modelConfigured =
@@ -38,57 +36,57 @@ export default async function SettingsPage() {
     <div className="space-y-6">
       <section className="rounded-[32px] bg-[#0C4A6E] p-8 text-white shadow-[0_28px_80px_rgba(12,74,110,0.22)]">
         <p className="inline-flex rounded-full bg-white/12 px-3 py-1 text-xs font-semibold tracking-[0.14em] text-sky-100">
-          System Settings
+          系统设置
         </p>
-        <h2 className="mt-5 text-4xl font-semibold tracking-tight">Settings</h2>
+        <h2 className="mt-5 text-4xl font-semibold tracking-tight">设置中心</h2>
         <p className="mt-4 max-w-3xl text-sm leading-8 text-sky-100/90">
-          System-wide runtime dependencies are managed here. The model service now uses a shared database-backed configuration instead of preset OpenAI env values.
+          这里统一管理系统运行依赖。模型服务现在使用共享的数据库配置，不再依赖预设的 OpenAI 环境变量。
         </p>
       </section>
 
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <div className="rounded-[28px] border border-white/80 bg-white/90 p-6 shadow-[0_20px_60px_rgba(14,65,98,0.08)]">
           <div className="flex items-center justify-between">
-            <p className="text-sm text-slate-500">Model service</p>
+            <p className="text-sm text-slate-500">模型服务</p>
             <Sparkles className="h-5 w-5 text-[#0369A1]" />
           </div>
           <p className="mt-4 text-lg font-semibold text-[#0C4A6E]">
-            {modelConfig.model || "Not configured"}
+            {modelConfig.model || "未配置"}
           </p>
           <p className="mt-2 break-all text-sm leading-7 text-slate-500">
-            {modelConfig.baseUrl || "No base URL"}
+            {modelConfig.baseUrl || "未配置 Base URL"}
           </p>
           <p className="mt-4 text-sm text-slate-600">
-            Status: {modelConfigured ? "Connected" : "Not configured"}
+            状态：{modelConfigured ? "已连接" : "未配置"}
           </p>
         </div>
 
         <div className="rounded-[28px] border border-white/80 bg-white/90 p-6 shadow-[0_20px_60px_rgba(14,65,98,0.08)]">
           <div className="flex items-center justify-between">
-            <p className="text-sm text-slate-500">Supabase</p>
-            <Cloud className="h-5 w-5 text-[#0369A1]" />
+            <p className="text-sm text-slate-500">本地 SQLite</p>
+            <Database className="h-5 w-5 text-[#0369A1]" />
           </div>
           <p className="mt-4 break-all text-lg font-semibold text-[#0C4A6E]">
-            {env.supabaseUrl || "Not configured"}
+            {env.sqliteDatabaseUrl || env.databaseUrl || "未配置"}
           </p>
           <p className="mt-4 text-sm text-slate-600">
-            Status: {supabaseConfigured ? "Connected" : "Not configured"}
+            状态：{sqliteConfigured ? "已连接" : "未配置"}
           </p>
         </div>
 
         <div className="rounded-[28px] border border-white/80 bg-white/90 p-6 shadow-[0_20px_60px_rgba(14,65,98,0.08)]">
           <div className="flex items-center justify-between">
-            <p className="text-sm text-slate-500">Tencent COS</p>
+            <p className="text-sm text-slate-500">腾讯云 COS</p>
             <FolderArchive className="h-5 w-5 text-[#0369A1]" />
           </div>
           <p className="mt-4 text-lg font-semibold text-[#0C4A6E]">
-            {env.tencentCosBucket || "Not configured"}
+            {env.tencentCosBucket || "未配置"}
           </p>
           <p className="mt-2 break-all text-sm leading-7 text-slate-500">
-            Region: {env.tencentCosRegion || "Not configured"}
+            地域：{env.tencentCosRegion || "未配置"}
           </p>
           <p className="mt-4 text-sm text-slate-600">
-            Status: {cosConfigured ? "Connected" : "Not configured"}
+            状态：{cosConfigured ? "已连接" : "未配置"}
           </p>
         </div>
       </section>
@@ -99,14 +97,14 @@ export default async function SettingsPage() {
         <div className="rounded-[28px] border border-white/80 bg-white/90 p-6 shadow-[0_20px_60px_rgba(14,65,98,0.08)]">
           <div className="flex items-center gap-2 text-xl font-semibold text-[#0C4A6E]">
             <Database className="h-5 w-5 text-[#0369A1]" />
-            Dependency status
+            依赖状态
           </div>
           <div className="mt-6 space-y-3">
             {[
-              { label: "Database", ok: databaseConfigured },
-              { label: "Supabase client", ok: supabaseConfigured },
-              { label: "Tencent COS", ok: cosConfigured },
-              { label: "Model API", ok: modelConfigured },
+              { label: "数据库", ok: databaseConfigured },
+              { label: "本地 SQLite", ok: sqliteConfigured },
+              { label: "腾讯云 COS", ok: cosConfigured },
+              { label: "模型 API", ok: modelConfigured },
             ].map((item) => (
               <div
                 key={item.label}
@@ -120,7 +118,7 @@ export default async function SettingsPage() {
                       : "bg-rose-50 text-rose-700"
                   }`}
                 >
-                  {item.ok ? "Ready" : "Missing"}
+                  {item.ok ? "就绪" : "缺失"}
                 </span>
               </div>
             ))}
@@ -130,7 +128,7 @@ export default async function SettingsPage() {
         <div className="rounded-[28px] border border-white/80 bg-white/90 p-6 shadow-[0_20px_60px_rgba(14,65,98,0.08)]">
           <div className="flex items-center gap-2 text-xl font-semibold text-[#0C4A6E]">
             <CheckCircle2 className="h-5 w-5 text-emerald-600" />
-            Current capabilities
+            当前能力
           </div>
           <ul className="mt-6 space-y-3 text-sm leading-7 text-slate-600">
             {capabilityList.map((item) => (

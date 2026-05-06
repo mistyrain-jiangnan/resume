@@ -1,4 +1,5 @@
-import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { createHash } from "node:crypto";
+import { prisma } from "@/lib/prisma";
 import {
   deleteCosObjects,
   downloadCosObject,
@@ -6,7 +7,7 @@ import {
   uploadCosObject,
 } from "@/lib/cos";
 import { analyzeResumeAgainstJd } from "@/lib/openai";
-import { extractTextFromResume, assertSupportedResume } from "@/lib/file-parsers";
+import { assertSupportedResume, extractTextFromResume } from "@/lib/file-parsers";
 import { getActiveModelConfig } from "@/lib/model-service-config";
 import {
   deriveScreeningTitle,
@@ -28,7 +29,8 @@ export type ResumeParseStatus =
   | "ANALYZING"
   | "ANALYZED"
   | "PARSE_FAILED"
-  | "ANALYSIS_FAILED";
+  | "ANALYSIS_FAILED"
+  | "DUPLICATE_SKIPPED";
 
 export type RiskCategoryGroup = {
   info_missing: string[];
@@ -38,7 +40,7 @@ export type RiskCategoryGroup = {
 
 export type RuleCheckItem = {
   item: string;
-  conclusion: "\u547d\u4e2d" | "\u672a\u547d\u4e2d" | "\u5f85\u6838\u9a8c";
+  conclusion: "命中" | "未命中" | "待核验";
   reason: string;
 };
 
@@ -82,6 +84,8 @@ export type ScreeningAnalysis = {
 export type ScreeningResume = {
   id: string;
   screeningJobId: string;
+  fileHash: string | null;
+  duplicateOfResumeId: string | null;
   fileName: string;
   storagePath: string;
   storageBucket: string | null;
@@ -116,17 +120,6 @@ export type ScreeningJob = {
   resumes: ScreeningResume[];
 };
 
-type ScreeningJobRow = Omit<ScreeningJob, "resumes">;
-type ScreeningResumeRow = Omit<ScreeningResume, "analysis">;
-type ScreeningAnalysisRow = Omit<ScreeningAnalysis, "dimensions">;
-
-type SerializedScreeningPayload = {
-  version: 2;
-  jdText: string;
-  hardRejectCriteria: string | null;
-  bonusCriteria: string | null;
-};
-
 const failedResumeStatuses: ResumeParseStatus[] = [
   "PARSE_FAILED",
   "ANALYSIS_FAILED",
@@ -149,9 +142,46 @@ const COS_DOWNLOAD_TIMEOUT_MS = 30_000;
 const RESUME_EXTRACT_TIMEOUT_MS = 60_000;
 const MODEL_ANALYSIS_TIMEOUT_MS = 300_000;
 
-function getSupabase() {
-  return createSupabaseAdminClient();
+const screeningInclude = {
+  resumes: {
+    orderBy: {
+      createdAt: "asc" as const,
+    },
+    include: {
+      analysis: {
+        include: {
+          dimensions: {
+            orderBy: {
+              dimensionKey: "asc" as const,
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+async function getScreeningRecordById(screeningJobId: string) {
+  return prisma.screeningJob.findUnique({
+    where: { id: screeningJobId },
+    include: screeningInclude,
+  });
 }
+
+async function listScreeningRecords() {
+  return prisma.screeningJob.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    include: screeningInclude,
+  });
+}
+
+type ScreeningRecord = NonNullable<
+  Awaited<ReturnType<typeof getScreeningRecordById>>
+>;
+type ScreeningRecordResume = ScreeningRecord["resumes"][number];
+type ScreeningRecordAnalysis = NonNullable<ScreeningRecordResume["analysis"]>;
+type ScreeningRecordDimension = ScreeningRecordAnalysis["dimensions"][number];
 
 function canProcessResume(status: ResumeParseStatus) {
   return processableResumeStatuses.includes(status);
@@ -178,39 +208,12 @@ async function withTimeout<T>(
   }
 }
 
-function serializeScreeningPayload(input: {
-  jdText: string;
-  hardRejectCriteria?: string | null;
-  bonusCriteria?: string | null;
-}) {
-  return JSON.stringify({
-    version: 2,
-    jdText: input.jdText.trim(),
-    hardRejectCriteria: input.hardRejectCriteria?.trim() || null,
-    bonusCriteria: input.bonusCriteria?.trim() || null,
-  } satisfies SerializedScreeningPayload);
-}
-
-function parseScreeningPayload(value: string) {
-  try {
-    const parsed = JSON.parse(value) as Partial<SerializedScreeningPayload>;
-
-    if (parsed.version === 2 && typeof parsed.jdText === "string") {
-      return {
-        jdText: parsed.jdText,
-        hardRejectCriteria: parsed.hardRejectCriteria ?? null,
-        bonusCriteria: parsed.bonusCriteria ?? null,
-      };
-    }
-  } catch {
-    // ignore and fall back to legacy plain-text JD
+function normalizeStringArray(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
   }
 
-  return {
-    jdText: value,
-    hardRejectCriteria: null,
-    bonusCriteria: null,
-  };
+  return value.filter((item): item is string => typeof item === "string");
 }
 
 function normalizeRiskCategories(value: unknown): RiskCategoryGroup {
@@ -225,15 +228,9 @@ function normalizeRiskCategories(value: unknown): RiskCategoryGroup {
   if (value && typeof value === "object") {
     const objectValue = value as Record<string, unknown>;
     return {
-      info_missing: Array.isArray(objectValue.info_missing)
-        ? objectValue.info_missing.filter((item): item is string => typeof item === "string")
-        : [],
-      job_mismatch: Array.isArray(objectValue.job_mismatch)
-        ? objectValue.job_mismatch.filter((item): item is string => typeof item === "string")
-        : [],
-      to_verify: Array.isArray(objectValue.to_verify)
-        ? objectValue.to_verify.filter((item): item is string => typeof item === "string")
-        : [],
+      info_missing: normalizeStringArray(objectValue.info_missing),
+      job_mismatch: normalizeStringArray(objectValue.job_mismatch),
+      to_verify: normalizeStringArray(objectValue.to_verify),
     };
   }
 
@@ -252,14 +249,14 @@ function normalizeRuleChecks(value: unknown): RuleCheckItem[] {
   return value
     .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
     .map((item) => ({
-      item: typeof item.item === "string" ? item.item : "\u672a\u547d\u540d\u89c4\u5219",
+      item: typeof item.item === "string" ? item.item : "未命名规则",
       conclusion:
-        item.conclusion === "\u547d\u4e2d" ||
-        item.conclusion === "\u672a\u547d\u4e2d" ||
-        item.conclusion === "\u5f85\u6838\u9a8c"
+        item.conclusion === "命中" ||
+        item.conclusion === "未命中" ||
+        item.conclusion === "待核验"
           ? item.conclusion
-          : "\u5f85\u6838\u9a8c",
-      reason: typeof item.reason === "string" ? item.reason : "\u672a\u63d0\u4f9b\u8bf4\u660e",
+          : "待核验",
+      reason: typeof item.reason === "string" ? item.reason : "未提供说明",
     }));
 }
 
@@ -281,145 +278,139 @@ function normalizeCandidateProfile(value: unknown) {
   };
 }
 
-function mapScreeningRows(
-  screenings: ScreeningJobRow[],
-  resumes: ScreeningResumeRow[],
-  analyses: ScreeningAnalysisRow[],
-  dimensions: ScreeningDimension[],
-) {
-  const dimensionsByAnalysisId = new Map<string, ScreeningDimension[]>();
-
-  for (const dimension of dimensions) {
-    const current = dimensionsByAnalysisId.get(dimension.resumeAnalysisId) ?? [];
-    current.push(dimension);
-    dimensionsByAnalysisId.set(dimension.resumeAnalysisId, current);
-  }
-
-  const analysesByResumeId = new Map<string, ScreeningAnalysis>();
-
-  for (const analysis of analyses) {
-    const normalizedProfile = normalizeCandidateProfile(analysis.candidateProfile);
-
-    analysesByResumeId.set(analysis.resumeId, {
-      ...analysis,
-      strengths: Array.isArray(analysis.strengths) ? analysis.strengths : [],
-      risks: normalizeRiskCategories(analysis.risks),
-      hardRejectChecks: normalizedProfile.hardRejectChecks,
-      bonusMatches: normalizedProfile.bonusMatches,
-      interviewQuestions: Array.isArray(analysis.interviewQuestions)
-        ? analysis.interviewQuestions
-        : [],
-      candidateProfile: normalizedProfile.profile,
-      dimensions:
-        dimensionsByAnalysisId.get(analysis.id)?.toSorted((a, b) =>
-          a.dimensionKey.localeCompare(b.dimensionKey),
-        ) ?? [],
-    });
-  }
-
-  const resumesByScreeningId = new Map<string, ScreeningResume[]>();
-
-  for (const resume of resumes) {
-    const current = resumesByScreeningId.get(resume.screeningJobId) ?? [];
-    current.push({
-      ...resume,
-      analysis: analysesByResumeId.get(resume.id) ?? null,
-    });
-    resumesByScreeningId.set(resume.screeningJobId, current);
-  }
-
-  return screenings.map((screening) => {
-    const parsedPayload = parseScreeningPayload(screening.jdText);
-
-    return {
-      ...screening,
-      jdText: parsedPayload.jdText,
-      hardRejectCriteria: parsedPayload.hardRejectCriteria,
-      bonusCriteria: parsedPayload.bonusCriteria,
-      resumes:
-        resumesByScreeningId
-          .get(screening.id)
-          ?.toSorted(
-            (left, right) =>
-              new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime(),
-          ) ?? [],
-    };
-  });
-}
-
-async function loadRelatedData(screeningIds: string[]) {
-  const supabase = getSupabase();
-
-  if (screeningIds.length === 0) {
-    return {
-      resumes: [] as ScreeningResumeRow[],
-      analyses: [] as ScreeningAnalysisRow[],
-      dimensions: [] as ScreeningDimension[],
-    };
-  }
-
-  const { data: resumes, error: resumesError } = await supabase
-    .from("Resume")
-    .select("*")
-    .in("screeningJobId", screeningIds);
-
-  if (resumesError) {
-    throw new Error(resumesError.message);
-  }
-
-  const resumeIds = (resumes ?? []).map((resume) => resume.id);
-
-  if (resumeIds.length === 0) {
-    return {
-      resumes: (resumes ?? []) as ScreeningResumeRow[],
-      analyses: [] as ScreeningAnalysisRow[],
-      dimensions: [] as ScreeningDimension[],
-    };
-  }
-
-  const { data: analyses, error: analysesError } = await supabase
-    .from("ResumeAnalysis")
-    .select("*")
-    .in("resumeId", resumeIds);
-
-  if (analysesError) {
-    throw new Error(analysesError.message);
-  }
-
-  const analysisIds = (analyses ?? []).map((analysis) => analysis.id);
-
-  if (analysisIds.length === 0) {
-    return {
-      resumes: (resumes ?? []) as ScreeningResumeRow[],
-      analyses: [] as ScreeningAnalysisRow[],
-      dimensions: [] as ScreeningDimension[],
-    };
-  }
-
-  const { data: dimensions, error: dimensionsError } = await supabase
-    .from("AnalysisDimension")
-    .select("*")
-    .in("resumeAnalysisId", analysisIds);
-
-  if (dimensionsError) {
-    throw new Error(dimensionsError.message);
-  }
-
+function mapDimension(dimension: ScreeningRecordDimension): ScreeningDimension {
   return {
-    resumes: (resumes ?? []) as ScreeningResumeRow[],
-    analyses: (analyses ?? []) as ScreeningAnalysisRow[],
-    dimensions: (dimensions ?? []) as ScreeningDimension[],
+    id: dimension.id,
+    resumeAnalysisId: dimension.resumeAnalysisId,
+    dimensionKey: dimension.dimensionKey,
+    dimensionName: dimension.dimensionName,
+    score: dimension.score,
+    reason: dimension.reason,
+    createdAt: dimension.createdAt.toISOString(),
   };
 }
 
+function mapAnalysis(analysis: ScreeningRecordAnalysis): ScreeningAnalysis {
+  const normalizedProfile = normalizeCandidateProfile(analysis.candidateProfile);
+
+  return {
+    id: analysis.id,
+    resumeId: analysis.resumeId,
+    overallScore: analysis.overallScore,
+    matchLevel: analysis.matchLevel,
+    summary: analysis.summary,
+    strengths: normalizeStringArray(analysis.strengths),
+    risks: normalizeRiskCategories(analysis.risks),
+    hardRejectChecks: normalizedProfile.hardRejectChecks,
+    bonusMatches: normalizedProfile.bonusMatches,
+    interviewQuestions: normalizeStringArray(analysis.interviewQuestions),
+    recommendation: analysis.recommendation,
+    candidateProfile: normalizedProfile.profile,
+    analysisModel: analysis.analysisModel,
+    createdAt: analysis.createdAt.toISOString(),
+    updatedAt: analysis.updatedAt.toISOString(),
+    dimensions: analysis.dimensions.map(mapDimension),
+  };
+}
+
+function mapResume(resume: ScreeningRecordResume): ScreeningResume {
+  return {
+    id: resume.id,
+    screeningJobId: resume.screeningJobId,
+    fileHash: resume.fileHash,
+    duplicateOfResumeId: resume.duplicateOfResumeId,
+    fileName: resume.fileName,
+    storagePath: resume.storagePath,
+    storageBucket: resume.storageBucket,
+    storageRegion: resume.storageRegion,
+    fileType: resume.fileType,
+    fileSize: resume.fileSize,
+    rawText: resume.rawText,
+    parseStatus: resume.parseStatus as ResumeParseStatus,
+    candidateName: resume.candidateName,
+    candidateEmail: resume.candidateEmail,
+    candidatePhone: resume.candidatePhone,
+    errorMessage: resume.errorMessage,
+    createdAt: resume.createdAt.toISOString(),
+    updatedAt: resume.updatedAt.toISOString(),
+    analysis: resume.analysis ? mapAnalysis(resume.analysis) : null,
+  };
+}
+
+function mapScreeningRecord(screening: ScreeningRecord): ScreeningJob {
+  return {
+    id: screening.id,
+    title: screening.title,
+    jdText: screening.jdText,
+    hardRejectCriteria: screening.hardRejectCriteria,
+    bonusCriteria: screening.bonusCriteria,
+    status: screening.status as ScreeningJobStatus,
+    totalResumes: screening.totalResumes,
+    processedResumes: screening.processedResumes,
+    failedResumes: screening.failedResumes,
+    averageScore: screening.averageScore,
+    highMatchCount: screening.highMatchCount,
+    createdAt: screening.createdAt.toISOString(),
+    updatedAt: screening.updatedAt.toISOString(),
+    resumes: screening.resumes.map(mapResume),
+  };
+}
+
+function buildFileHash(buffer: Buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+async function findExistingResumeByHash(
+  screeningJobId: string,
+  fileHash: string,
+) {
+  return prisma.resume.findFirst({
+    where: {
+      screeningJobId,
+      fileHash,
+      NOT: {
+        parseStatus: "DUPLICATE_SKIPPED",
+      },
+    },
+    orderBy: {
+      createdAt: "asc",
+    },
+  });
+}
+
 async function uploadResumeFiles(screeningJobId: string, files: File[]) {
-  const supabase = getSupabase();
   const storageConfig = getDefaultCosBucketConfig();
+  let uploadedCount = 0;
+  let duplicateCount = 0;
 
   for (const file of files) {
     assertSupportedResume(file.name, file.type);
 
     const buffer = Buffer.from(await file.arrayBuffer());
+    const fileHash = buildFileHash(buffer);
+    const duplicateResume = await findExistingResumeByHash(screeningJobId, fileHash);
+
+    if (duplicateResume) {
+      duplicateCount += 1;
+
+      await prisma.resume.create({
+        data: {
+          screeningJobId,
+          fileHash,
+          duplicateOfResumeId: duplicateResume.id,
+          fileName: file.name,
+          storagePath: "",
+          storageBucket: null,
+          storageRegion: null,
+          fileType: file.type || "application/octet-stream",
+          fileSize: file.size,
+          parseStatus: "DUPLICATE_SKIPPED",
+          errorMessage: `重复件：与“${duplicateResume.fileName}”内容一致，已跳过分析。`,
+        },
+      });
+      continue;
+    }
+
     const storagePath = `${screeningJobId}/${crypto.randomUUID()}-${safeFileName(file.name)}`;
 
     try {
@@ -437,73 +428,44 @@ async function uploadResumeFiles(screeningJobId: string, files: File[]) {
       throw new Error(`Failed to upload ${file.name}: ${message}`);
     }
 
-    const { error: resumeError } = await supabase.from("Resume").insert({
-      screeningJobId,
-      fileName: file.name,
-      storagePath,
-      storageBucket: storageConfig.bucket,
-      storageRegion: storageConfig.region,
-      fileType: file.type || "application/octet-stream",
-      fileSize: file.size,
-      parseStatus: "UPLOADED",
+    await prisma.resume.create({
+      data: {
+        screeningJobId,
+        fileHash,
+        fileName: file.name,
+        storagePath,
+        storageBucket: storageConfig.bucket,
+        storageRegion: storageConfig.region,
+        fileType: file.type || "application/octet-stream",
+        fileSize: file.size,
+        parseStatus: "UPLOADED",
+      },
     });
 
-    if (resumeError) {
-      throw new Error(`闁告劖鐟ラ崣鍡欑不閳ь剟宕㈤崱姘煎敹鐟滅増娲栭妵鎴犳嫻閵夘垳绐?{resumeError.message}`);
-    }
+    uploadedCount += 1;
   }
+
+  return {
+    uploadedCount,
+    duplicateCount,
+  };
 }
 
 export async function listScreenings() {
-  const supabase = getSupabase();
-  const { data: screenings, error } = await supabase
-    .from("ScreeningJob")
-    .select("*")
-    .order("createdAt", { ascending: false })
-    .limit(20);
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  const rows = (screenings ?? []) as ScreeningJobRow[];
-  const related = await loadRelatedData(rows.map((screening) => screening.id));
-
-  return mapScreeningRows(rows, related.resumes, related.analyses, related.dimensions);
+  const screenings = await listScreeningRecords();
+  return screenings.map(mapScreeningRecord);
 }
 
 export async function getScreeningById(id: string) {
-  const supabase = getSupabase();
-  const { data: screening, error } = await supabase
-    .from("ScreeningJob")
-    .select("*")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  if (!screening) {
-    return null;
-  }
-
-  const related = await loadRelatedData([id]);
-
-  return mapScreeningRows(
-    [screening as ScreeningJobRow],
-    related.resumes,
-    related.analyses,
-    related.dimensions,
-  )[0];
+  const screening = await getScreeningRecordById(id);
+  return screening ? mapScreeningRecord(screening) : null;
 }
 
 export async function deleteScreeningJob(screeningJobId: string) {
-  const supabase = getSupabase();
   const screening = await getScreeningById(screeningJobId);
 
   if (!screening) {
-    throw new Error("\u7b5b\u9009\u4efb\u52a1\u4e0d\u5b58\u5728\u3002");
+    throw new Error("筛选任务不存在。");
   }
 
   const storageObjects = screening.resumes
@@ -523,15 +485,17 @@ export async function deleteScreeningJob(screeningJobId: string) {
       throw new Error(`Failed to delete stored resume files: ${message}`);
     }
   }
-  const { error: deleteError } = await supabase
-    .from("ScreeningJob")
-    .delete()
-    .eq("id", screeningJobId);
 
-  if (deleteError) {
-    throw new Error(`闁告帞濞€濞呭海绮靛☉鈶╁亾婢跺宕查柛鏂衡偓鐐戒杭閻犳劑鍎荤槐?{deleteError.message}`);
-  }
+  await prisma.screeningJob.delete({
+    where: { id: screeningJobId },
+  });
 }
+
+export type ScreeningUploadResult = {
+  screening: ScreeningJob;
+  uploadedCount: number;
+  duplicateCount: number;
+};
 
 export async function createScreeningJob(input: {
   title?: string;
@@ -539,72 +503,72 @@ export async function createScreeningJob(input: {
   hardRejectCriteria?: string;
   bonusCriteria?: string;
   files: File[];
-}) {
+}): Promise<ScreeningUploadResult> {
   if (!input.jdText.trim()) {
-    throw new Error("\u5c97\u4f4d JD \u4e0d\u80fd\u4e3a\u7a7a\u3002");
+    throw new Error("岗位 JD 不能为空。");
   }
 
   if (input.files.length === 0) {
-    throw new Error(
-      "\u8bf7\u81f3\u5c11\u4e0a\u4f20\u4e00\u4efd PDF \u6216 DOCX \u7b80\u5386\u3002",
-    );
+    throw new Error("请至少上传一份 PDF 或 DOCX 简历。");
   }
 
-  const supabase = getSupabase();
   const title = input.title?.trim() || deriveScreeningTitle(input.jdText);
-
-  const { data: screening, error: screeningError } = await supabase
-    .from("ScreeningJob")
-    .insert({
+  const screening = await prisma.screeningJob.create({
+    data: {
       title,
-      jdText: serializeScreeningPayload({
-        jdText: input.jdText,
-        hardRejectCriteria: input.hardRejectCriteria,
-        bonusCriteria: input.bonusCriteria,
-      }),
+      jdText: input.jdText.trim(),
+      hardRejectCriteria: input.hardRejectCriteria?.trim() || null,
+      bonusCriteria: input.bonusCriteria?.trim() || null,
       status: "PENDING",
       totalResumes: input.files.length,
-    })
-    .select("*")
-    .single();
+    },
+  });
 
-  if (screeningError || !screening) {
-    throw new Error(
-      screeningError?.message ?? "\u521b\u5efa\u7b5b\u9009\u4efb\u52a1\u5931\u8d25\u3002",
-    );
+  const uploadSummary = await uploadResumeFiles(screening.id, input.files);
+  const syncedScreening = await syncScreeningStats(screening.id);
+
+  if (!syncedScreening) {
+    throw new Error("创建筛选任务后未能重新加载任务数据。");
   }
 
-  await uploadResumeFiles(screening.id, input.files);
-
-  return screening as ScreeningJobRow;
+  return {
+    screening: syncedScreening,
+    ...uploadSummary,
+  };
 }
 
 export async function appendResumesToScreening(
   screeningJobId: string,
   files: File[],
-) {
+): Promise<ScreeningUploadResult> {
   if (files.length === 0) {
-    throw new Error(
-      "\u8bf7\u81f3\u5c11\u4e0a\u4f20\u4e00\u4efd PDF \u6216 DOCX \u7b80\u5386\u3002",
-    );
+    throw new Error("请至少上传一份 PDF 或 DOCX 简历。");
   }
 
   const screening = await getScreeningById(screeningJobId);
 
   if (!screening) {
-    throw new Error("\u7b5b\u9009\u4efb\u52a1\u4e0d\u5b58\u5728\u3002");
+    throw new Error("筛选任务不存在。");
   }
 
-  await uploadResumeFiles(screeningJobId, files);
+  const uploadSummary = await uploadResumeFiles(screeningJobId, files);
+  const syncedScreening = await syncScreeningStats(screeningJobId);
 
-  return syncScreeningStats(screeningJobId);
+  if (!syncedScreening) {
+    throw new Error("追加简历后未能重新加载任务数据。");
+  }
+
+  return {
+    screening: syncedScreening,
+    ...uploadSummary,
+  };
 }
 
 export async function retryFailedResumes(screeningJobId: string) {
   const screening = await getScreeningById(screeningJobId);
 
   if (!screening) {
-    throw new Error("\u7b5b\u9009\u4efb\u52a1\u4e0d\u5b58\u5728\u3002");
+    throw new Error("筛选任务不存在。");
   }
 
   const failedResumes = screening.resumes.filter((resume) =>
@@ -615,29 +579,26 @@ export async function retryFailedResumes(screeningJobId: string) {
     return syncScreeningStats(screeningJobId);
   }
 
-  const supabase = getSupabase();
   const analysisIds = failedResumes
     .map((resume) => resume.analysis?.id)
     .filter((value): value is string => Boolean(value));
 
   if (analysisIds.length > 0) {
-    const { error: deleteDimensionsError } = await supabase
-      .from("AnalysisDimension")
-      .delete()
-      .in("resumeAnalysisId", analysisIds);
+    await prisma.analysisDimension.deleteMany({
+      where: {
+        resumeAnalysisId: {
+          in: analysisIds,
+        },
+      },
+    });
 
-    if (deleteDimensionsError) {
-      throw new Error(deleteDimensionsError.message);
-    }
-
-    const { error: deleteAnalysesError } = await supabase
-      .from("ResumeAnalysis")
-      .delete()
-      .in("id", analysisIds);
-
-    if (deleteAnalysesError) {
-      throw new Error(deleteAnalysesError.message);
-    }
+    await prisma.resumeAnalysis.deleteMany({
+      where: {
+        id: {
+          in: analysisIds,
+        },
+      },
+    });
   }
 
   for (const resume of failedResumes) {
@@ -646,20 +607,16 @@ export async function retryFailedResumes(screeningJobId: string) {
         ? "EXTRACTED"
         : "UPLOADED";
 
-    const { error: resumeError } = await supabase
-      .from("Resume")
-      .update({
+    await prisma.resume.update({
+      where: { id: resume.id },
+      data: {
         parseStatus: nextStatus,
         errorMessage: null,
         candidateName: null,
         candidateEmail: null,
         candidatePhone: null,
-      })
-      .eq("id", resume.id);
-
-    if (resumeError) {
-      throw new Error(resumeError.message);
-    }
+      },
+    });
   }
 
   return syncScreeningStats(screeningJobId);
@@ -669,7 +626,7 @@ export async function syncScreeningStats(screeningJobId: string) {
   const screening = await getScreeningById(screeningJobId);
 
   if (!screening) {
-    throw new Error("\u7b5b\u9009\u4efb\u52a1\u4e0d\u5b58\u5728\u3002");
+    throw new Error("筛选任务不存在。");
   }
 
   const analyzed = screening.resumes.filter(
@@ -677,6 +634,9 @@ export async function syncScreeningStats(screeningJobId: string) {
   );
   const failed = screening.resumes.filter((resume) =>
     failedResumeStatuses.includes(resume.parseStatus),
+  );
+  const duplicateSkipped = screening.resumes.filter(
+    (resume) => resume.parseStatus === "DUPLICATE_SKIPPED",
   );
   const finished = screening.resumes.filter((resume) =>
     isTerminalResumeStatus(resume.parseStatus),
@@ -700,7 +660,13 @@ export async function syncScreeningStats(screeningJobId: string) {
   let status: ScreeningJobStatus = screening.status;
 
   if (screening.resumes.length > 0 && finished.length === screening.resumes.length) {
-    if (analyzed.length === 0) {
+    if (
+      analyzed.length === 0 &&
+      duplicateSkipped.length > 0 &&
+      duplicateSkipped.length === screening.resumes.length
+    ) {
+      status = "COMPLETED";
+    } else if (analyzed.length === 0) {
       status = "FAILED";
     } else if (failed.length > 0) {
       status = "COMPLETED_WITH_ERRORS";
@@ -713,22 +679,17 @@ export async function syncScreeningStats(screeningJobId: string) {
     status = "PENDING";
   }
 
-  const supabase = getSupabase();
-  const { error } = await supabase
-    .from("ScreeningJob")
-    .update({
+  await prisma.screeningJob.update({
+    where: { id: screeningJobId },
+    data: {
       status,
       totalResumes: screening.resumes.length,
       processedResumes: analyzed.length,
       failedResumes: failed.length,
       averageScore,
       highMatchCount,
-    })
-    .eq("id", screeningJobId);
-
-  if (error) {
-    throw new Error(error.message);
-  }
+    },
+  });
 
   return getScreeningById(screeningJobId);
 }
@@ -737,7 +698,7 @@ export async function processScreeningJob(screeningJobId: string) {
   const screening = await getScreeningById(screeningJobId);
 
   if (!screening) {
-    throw new Error("\u7b5b\u9009\u4efb\u52a1\u4e0d\u5b58\u5728\u3002");
+    throw new Error("筛选任务不存在。");
   }
 
   const resumesToProcess = screening.resumes.filter((resume) =>
@@ -749,23 +710,23 @@ export async function processScreeningJob(screeningJobId: string) {
   }
 
   const modelConfig = await getActiveModelConfig();
-  const supabase = getSupabase();
-  await supabase
-    .from("ScreeningJob")
-    .update({ status: "PROCESSING" })
-    .eq("id", screeningJobId);
+
+  await prisma.screeningJob.update({
+    where: { id: screeningJobId },
+    data: { status: "PROCESSING" },
+  });
 
   for (const resume of resumesToProcess) {
     let stage: "extract" | "analysis" = "extract";
 
     try {
-      await supabase
-        .from("Resume")
-        .update({
+      await prisma.resume.update({
+        where: { id: resume.id },
+        data: {
           parseStatus: "EXTRACTING",
           errorMessage: null,
-        })
-        .eq("id", resume.id);
+        },
+      });
 
       const buffer = await withTimeout(
         downloadCosObject({
@@ -787,26 +748,24 @@ export async function processScreeningJob(screeningJobId: string) {
       );
 
       if (!rawText.trim()) {
-        throw new Error(
-          "\u672a\u80fd\u4ece\u7b80\u5386\u4e2d\u63d0\u53d6\u5230\u6709\u6548\u6587\u672c\u3002",
-        );
+        throw new Error("未能从简历中提取到有效文本。");
       }
 
-      await supabase
-        .from("Resume")
-        .update({
+      await prisma.resume.update({
+        where: { id: resume.id },
+        data: {
           rawText,
           parseStatus: "EXTRACTED",
           errorMessage: null,
-        })
-        .eq("id", resume.id);
+        },
+      });
 
-      await supabase
-        .from("Resume")
-        .update({
+      await prisma.resume.update({
+        where: { id: resume.id },
+        data: {
           parseStatus: "ANALYZING",
-        })
-        .eq("id", resume.id);
+        },
+      });
 
       stage = "analysis";
 
@@ -823,90 +782,94 @@ export async function processScreeningJob(screeningJobId: string) {
         "The AI analysis request timed out.",
       );
 
-      const { data: analysisRow, error: analysisError } = await supabase
-        .from("ResumeAnalysis")
-        .upsert(
-          {
-            resumeId: resume.id,
-            overallScore: analysis.scoring.overall_score,
-            matchLevel: analysis.scoring.match_level,
-            summary: analysis.summary,
-            strengths: analysis.strengths,
-            risks: analysis.risks,
-            interviewQuestions: analysis.interview_questions,
-            recommendation: analysis.recommendation,
-            candidateProfile: {
-              ...analysis.candidate_profile,
-              __screeningMeta: {
-                hardRejectChecks: analysis.hard_reject_checks,
-                bonusMatches: analysis.bonus_matches,
-              },
+      const analysisRow = await prisma.resumeAnalysis.upsert({
+        where: {
+          resumeId: resume.id,
+        },
+        update: {
+          overallScore: analysis.scoring.overall_score,
+          matchLevel: analysis.scoring.match_level,
+          summary: analysis.summary,
+          strengths: analysis.strengths,
+          risks: analysis.risks,
+          interviewQuestions: analysis.interview_questions,
+          recommendation: analysis.recommendation,
+          candidateProfile: {
+            ...analysis.candidate_profile,
+            __screeningMeta: {
+              hardRejectChecks: analysis.hard_reject_checks,
+              bonusMatches: analysis.bonus_matches,
             },
-            analysisModel: modelConfig.model,
           },
-          {
-            onConflict: "resumeId",
+          analysisModel: modelConfig.model,
+        },
+        create: {
+          resumeId: resume.id,
+          overallScore: analysis.scoring.overall_score,
+          matchLevel: analysis.scoring.match_level,
+          summary: analysis.summary,
+          strengths: analysis.strengths,
+          risks: analysis.risks,
+          interviewQuestions: analysis.interview_questions,
+          recommendation: analysis.recommendation,
+          candidateProfile: {
+            ...analysis.candidate_profile,
+            __screeningMeta: {
+              hardRejectChecks: analysis.hard_reject_checks,
+              bonusMatches: analysis.bonus_matches,
+            },
           },
-        )
-        .select("*")
-        .single();
+          analysisModel: modelConfig.model,
+        },
+      });
 
-      if (analysisError || !analysisRow) {
-        throw new Error(
-          analysisError?.message ?? "Failed to save analysis result.",
+      await prisma.analysisDimension.deleteMany({
+        where: {
+          resumeAnalysisId: analysisRow.id,
+        },
+      });
+
+      if (analysis.scoring.dimensions.length > 0) {
+        await prisma.$transaction(
+          analysis.scoring.dimensions.map((dimension) =>
+            prisma.analysisDimension.create({
+              data: {
+                resumeAnalysisId: analysisRow.id,
+                dimensionKey: dimension.key,
+                dimensionName: dimension.name,
+                score: dimension.score,
+                reason: dimension.reason,
+              },
+            }),
+          ),
         );
       }
 
-      const { error: deleteDimensionsError } = await supabase
-        .from("AnalysisDimension")
-        .delete()
-        .eq("resumeAnalysisId", analysisRow.id);
-
-      if (deleteDimensionsError) {
-        throw new Error(deleteDimensionsError.message);
-      }
-
-      const { error: dimensionError } = await supabase
-        .from("AnalysisDimension")
-        .insert(
-          analysis.scoring.dimensions.map((dimension) => ({
-            resumeAnalysisId: analysisRow.id,
-            dimensionKey: dimension.key,
-            dimensionName: dimension.name,
-            score: dimension.score,
-            reason: dimension.reason,
-          })),
-        );
-
-      if (dimensionError) {
-        throw new Error(dimensionError.message);
-      }
-
-      await supabase
-        .from("Resume")
-        .update({
+      await prisma.resume.update({
+        where: { id: resume.id },
+        data: {
           parseStatus: "ANALYZED",
           candidateName: analysis.candidate_profile.name || null,
           candidateEmail: analysis.candidate_profile.email || null,
           candidatePhone: analysis.candidate_profile.phone || null,
           errorMessage: null,
-        })
-        .eq("id", resume.id);
+        },
+      });
     } catch (error) {
       const message =
         error instanceof Error
           ? error.message
-          : "\u7b80\u5386\u5206\u6790\u8fc7\u7a0b\u4e2d\u53d1\u751f\u672a\u77e5\u9519\u8bef\u3002";
+          : "简历分析过程中发生未知错误。";
       const failedStatus: ResumeParseStatus =
         stage === "extract" ? "PARSE_FAILED" : "ANALYSIS_FAILED";
 
-      await supabase
-        .from("Resume")
-        .update({
+      await prisma.resume.update({
+        where: { id: resume.id },
+        data: {
           parseStatus: failedStatus,
           errorMessage: message,
-        })
-        .eq("id", resume.id);
+        },
+      });
     } finally {
       await syncScreeningStats(screeningJobId);
     }
@@ -915,5 +878,40 @@ export async function processScreeningJob(screeningJobId: string) {
   return syncScreeningStats(screeningJobId);
 }
 
+export async function failActiveScreeningRun(
+  screeningJobId: string,
+  errorMessage: string,
+) {
+  const screening = await getScreeningById(screeningJobId);
 
+  if (!screening) {
+    throw new Error("筛选任务不存在。");
+  }
 
+  const resumesToFail = screening.resumes.filter((resume) =>
+    canProcessResume(resume.parseStatus),
+  );
+
+  if (resumesToFail.length === 0) {
+    await prisma.screeningJob.update({
+      where: { id: screeningJobId },
+      data: { status: "FAILED" },
+    });
+
+    return syncScreeningStats(screeningJobId);
+  }
+
+  await prisma.$transaction(
+    resumesToFail.map((resume) =>
+      prisma.resume.update({
+        where: { id: resume.id },
+        data: {
+          parseStatus: "ANALYSIS_FAILED",
+          errorMessage,
+        },
+      }),
+    ),
+  );
+
+  return syncScreeningStats(screeningJobId);
+}

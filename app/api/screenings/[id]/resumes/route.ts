@@ -15,8 +15,15 @@ export async function POST(request: Request, context: Context) {
       .getAll("files")
       .filter((value): value is File => value instanceof File);
 
-    const screening = await appendResumesToScreening(id, files);
-    return NextResponse.json({ screening }, { status: 201 });
+    const result = await appendResumesToScreening(id, files);
+    return NextResponse.json(
+      {
+        screening: result.screening,
+        uploadedCount: result.uploadedCount,
+        duplicateCount: result.duplicateCount,
+      },
+      { status: 201 },
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : "追加简历失败。";
     return NextResponse.json({ error: message }, { status: 400 });

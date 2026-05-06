@@ -3,9 +3,8 @@ generator client {
 }
 
 datasource db {
-  provider  = "postgresql"
-  url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
 }
 
 enum ScreeningJobStatus {
@@ -24,6 +23,7 @@ enum ResumeParseStatus {
   ANALYZED
   PARSE_FAILED
   ANALYSIS_FAILED
+  DUPLICATE_SKIPPED
 }
 
 enum ModelConfigConnectionStatus {
@@ -35,7 +35,9 @@ enum ModelConfigConnectionStatus {
 model ScreeningJob {
   id               String             @id @default(cuid())
   title            String
-  jdText           String             @db.Text
+  jdText           String
+  hardRejectCriteria String?
+  bonusCriteria    String?
   status           ScreeningJobStatus @default(PENDING)
   totalResumes     Int                @default(0)
   processedResumes Int                @default(0)
@@ -53,24 +55,27 @@ model ScreeningJob {
 model Resume {
   id             String          @id @default(cuid())
   screeningJobId String
+  fileHash       String?
+  duplicateOfResumeId String?
   fileName       String
   storagePath    String
   storageBucket  String?
   storageRegion  String?
   fileType       String
   fileSize       Int
-  rawText        String?         @db.Text
+  rawText        String?
   parseStatus    ResumeParseStatus @default(UPLOADED)
   candidateName  String?
   candidateEmail String?
   candidatePhone String?
-  errorMessage   String?         @db.Text
+  errorMessage   String?
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
   screeningJob   ScreeningJob    @relation(fields: [screeningJobId], references: [id], onDelete: Cascade)
   analysis       ResumeAnalysis?
 
   @@index([screeningJobId])
+  @@index([screeningJobId, fileHash])
   @@index([parseStatus])
 }
 
@@ -79,7 +84,7 @@ model ResumeAnalysis {
   resumeId           String              @unique
   overallScore       Int
   matchLevel         String
-  summary            String              @db.Text
+  summary            String
   strengths          Json
   risks              Json
   interviewQuestions Json
@@ -100,7 +105,7 @@ model AnalysisDimension {
   dimensionKey     String
   dimensionName    String
   score            Int
-  reason           String         @db.Text
+  reason           String
   createdAt        DateTime       @default(now())
   resumeAnalysis   ResumeAnalysis @relation(fields: [resumeAnalysisId], references: [id], onDelete: Cascade)
 
@@ -116,7 +121,7 @@ model ModelServiceConfig {
   apiKeyLast4         String?
   connectionStatus    ModelConfigConnectionStatus @default(NOT_CONFIGURED)
   lastTestedAt        DateTime?
-  lastConnectionError String?                     @db.Text
+  lastConnectionError String?
   createdAt           DateTime                    @default(now())
   updatedAt           DateTime                    @updatedAt
 }

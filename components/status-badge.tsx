@@ -78,6 +78,11 @@ const resumeStatusMap: Record<string, BadgeTone> = {
     className: "bg-rose-100 text-rose-700",
     icon: XCircle,
   },
+  DUPLICATE_SKIPPED: {
+    label: "重复件",
+    className: "bg-amber-100 text-amber-800",
+    icon: AlertTriangle,
+  },
 };
 
 export function StatusBadge({
